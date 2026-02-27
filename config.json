@@ -1,0 +1,24 @@
+{
+  "daily": {
+    "active": true,
+    "channelId": "1468361526204301630",
+    "drawTime": "10:00",
+    "prize": "100",
+    "winners": 1,
+    "nextDraw": "2026-02-26T10:00:00.000Z",
+    "instanceId": "16B0E604946271C5"
+  },
+  "chatLogChannel": "1468361526204301630",
+  "weekly": {
+    "active": true,
+    "channelId": "1468361526204301630",
+    "drawTime": "10:00",
+    "prize": "100 Robux <:robuxnew:1439165435689041963>",
+    "winners": 2,
+    "nextDraw": "2026-03-04T10:00:00.000Z",
+    "instanceId": "491A0745ED83D6D5"
+  },
+  "botManagerRole": "1468751367500861552",
+  "raffleManagerRole": "1468751367500861552",
+  "spamLogChannel": "1469560318341550194"
+}

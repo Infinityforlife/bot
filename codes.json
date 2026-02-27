@@ -1,0 +1,16 @@
+{
+  "FREE1": {
+    "reward": {
+      "robux": 1
+    },
+    "maxUses": 5,
+    "uses": 2
+  },
+  "FREE2": {
+    "reward": {
+      "robux": 50
+    },
+    "maxUses": 1,
+    "uses": 0
+  }
+}

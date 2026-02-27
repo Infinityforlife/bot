@@ -1,0 +1,503 @@
+require('dotenv').config();
+const {
+  Client,
+  GatewayIntentBits,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  RoleSelectMenuBuilder,
+  ChannelSelectMenuBuilder,
+  PermissionFlagsBits,
+  ChannelType,
+  SlashCommandBuilder,
+  REST,
+  Routes
+} = require('discord.js');
+const fs = require('fs').promises;
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMembers,
+  ],
+});
+
+const CONFIG_PATH = './config.json';
+const PRIZES_PATH = './prizes.json';
+const MSGLOG_PATH = './msglog.json'; // new file for channel-specific message counts
+
+let config = {
+  botManagerRole: null,
+  raffleManagerRole: null,
+  chatLogChannelId: null, // new: channel to log messages from
+  weekly: { active: false, channelId: null, drawTime: null, prize: null, winners: null, nextDraw: null },
+  daily:  { active: false, channelId: null, drawTime: null, prize: null, winners: null, nextDraw: null },
+};
+
+let prizes = {};
+let msgLog = {}; // { guildId: { channelId: { userId: count } } }
+
+async function loadData() {
+  try { config = JSON.parse(await fs.readFile(CONFIG_PATH, 'utf8')); } catch {}
+  try { prizes = JSON.parse(await fs.readFile(PRIZES_PATH, 'utf8')); } catch { prizes = {}; }
+  try { msgLog = JSON.parse(await fs.readFile(MSGLOG_PATH, 'utf8')); } catch { msgLog = {}; }
+}
+
+async function saveConfig() { await fs.writeFile(CONFIG_PATH, JSON.stringify(config, null, 2)); }
+async function savePrizes() { await fs.writeFile(PRIZES_PATH, JSON.stringify(prizes, null, 2)); }
+async function saveMsgLog() { await fs.writeFile(MSGLOG_PATH, JSON.stringify(msgLog, null, 2)); }
+
+function isBotManager(member) {
+  if (member.id === member.guild.ownerId) return true;
+  if (!config.botManagerRole) return member.permissions.has(PermissionFlagsBits.Administrator);
+  return member.roles.cache.has(config.botManagerRole);
+}
+
+function isRaffleManager(member) {
+  if (member.id === member.guild.ownerId) return true;
+  return config.raffleManagerRole && member.roles.cache.has(config.raffleManagerRole);
+}
+
+function generateUniqueId() {
+  let id;
+  do { id = Math.random().toString(36).slice(2, 10).toUpperCase(); }
+  while (Object.values(prizes).some(arr => arr.some(p => p.id === id)));
+  return id;
+}
+
+function getNextDrawTime(timeStr = "10:00", daysLater) {
+  if (!timeStr || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(timeStr)) timeStr = "10:00";
+  const [h, m] = timeStr.split(':').map(Number);
+  const now = new Date();
+  let target = new Date(now);
+  target.setUTCHours(h, m, 0, 0);
+  if (target <= now) target.setUTCDate(target.getUTCDate() + daysLater);
+  return target;
+}
+
+async function fetchAllMessagesAfter(channel, since) {
+  const messages = [];
+  let lastId = null;
+  while (true) {
+    const batch = await channel.messages.fetch({ limit: 100, before: lastId }).catch(() => new Map());
+    if (!batch.size) break;
+    lastId = batch.last()?.id;
+    messages.push(...[...batch.values()].filter(m => m.createdTimestamp > since && !m.author.bot));
+    if (batch.size < 100) break;
+  }
+  return messages;
+}
+
+async function runDraw(type) {
+  const r = config[type];
+  if (!r || !r.active || !r.channelId) return;
+  const ch = client.channels.cache.get(r.channelId);
+  if (!ch) return;
+
+  const since = new Date(Date.now() - (type === 'weekly' ? 7 : 1) * 86400000);
+  const msgs = await fetchAllMessagesAfter(ch, since);
+
+  let winnersList = 'No messages this period → no winners.';
+  let mentions = '';
+  let winnerPings = '';
+
+  if (msgs.length > 0) {
+    const count = new Map();
+    msgs.forEach(m => count.set(m.author.id, (count.get(m.author.id) || 0) + 1));
+
+    let users = [...count.keys()], weights = [...count.values()];
+    const winners = [];
+    for (let i = 0; i < r.winners && users.length; i++) {
+      const idx = weightedRandom(weights);
+      winners.push(users[idx]);
+      users.splice(idx, 1);
+      weights.splice(idx, 1);
+    }
+
+    const date = new Date().toISOString().split('T')[0];
+    mentions = winners.map(id => `<@${id}>`).join(', ');
+    winnerPings = winners.map(id => `<@${id}>`).join('\n');
+
+    for (const uid of winners) {
+      if (!prizes[uid]) prizes[uid] = [];
+      prizes[uid].push({ prize: r.prize, date, id: generateUniqueId() });
+    }
+    await savePrizes();
+
+    const winnerWord = r.winners === 1 ? 'WINNER' : 'WINNERS';
+    winnersList = `**${type.toUpperCase()} Chat Rewards ${winnerWord}**\n\n${winnerPings}`;
+  }
+
+  await ch.send(winnersList);
+
+  // Auto-repeat
+  const days = type === 'weekly' ? 7 : 1;
+  r.nextDraw = getNextDrawTime(r.drawTime || "10:00", days).toISOString();
+  await saveConfig();
+
+  const nextDraw = new Date(r.nextDraw);
+  const raffleV2 = {
+    flags: 32768,
+    components: [{
+      type: 17,
+      accent_color: 12500670,
+      components: [
+        {
+          type: 10,
+          content: `## <a:emoji:1468753405316169967> ${type === 'weekly' ? 'Weekly' : 'Daily'} Chat Raffle\n**Prize**: ${r.prize}\n\n<:star:1468752797569908992> **${r.winners} ${r.winners === 1 ? 'WINNER' : 'WINNERS'} ${type.toUpperCase()}** <:star:1468752797569908992>`
+        },
+        { type: 14, spacing: 2 },
+        {
+          type: 10,
+          content: "Every message sent is automatically included in each draw. If you win, please open a https://discord.com/channels/1178164148643823666/1183283096972427305 to claim your payment."
+        },
+        { type: 14, spacing: 2 },
+        {
+          type: 10,
+          content: `Drawing: <t:${Math.floor(nextDraw.getTime() / 1000)}:R> <a:emoji:1468753405316169967>`
+        },
+        { type: 14, spacing: 2 },
+        {
+          type: 12,
+          items: [{ media: { url: "https://infinityforlife.github.io/payouts/images/raffle.png" } }]
+        }
+      ]
+    }]
+  };
+
+  await ch.send(raffleV2);
+}
+
+function weightedRandom(weights) {
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = Math.random() * total;
+  for (let i = 0; i < weights.length; i++) {
+    if (r < weights[i]) return i;
+    r -= weights[i];
+  }
+  return 0;
+}
+
+setInterval(async () => {
+  const now = new Date();
+  for (const type of ['weekly', 'daily']) {
+    const r = config[type];
+    if (r && r.active && r.nextDraw && now >= new Date(r.nextDraw)) {
+      await runDraw(type).catch(console.error);
+    }
+  }
+}, 60000);
+
+// Message counting - only in the selected chat log channel
+client.on('messageCreate', async message => {
+  if (message.author.bot || !message.guild || !message.channel) return;
+  if (!config.chatLogChannelId || message.channel.id !== config.chatLogChannelId) return;
+
+  const guildId = message.guild.id;
+  const channelId = message.channel.id;
+  const userId = message.author.id;
+
+  if (!msgLog[guildId]) msgLog[guildId] = {};
+  if (!msgLog[guildId][channelId]) msgLog[guildId][channelId] = {};
+
+  const counts = msgLog[guildId][channelId];
+  counts[userId] = (counts[userId] || 0) + 1;
+
+  // Save every 10 messages to avoid IO overload
+  if (Object.values(counts).reduce((a, b) => a + b, 0) % 10 === 0) {
+    await saveMsgLog().catch(console.error);
+  }
+});
+
+client.once('clientReady', async () => {
+  await loadData();
+  console.log(`Logged in as ${client.user.tag}`);
+
+  const commands = [
+    new SlashCommandBuilder()
+      .setName('setup')
+      .setDescription('Open bot configuration panel')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+    new SlashCommandBuilder()
+      .setName('weeklyraffle')
+      .setDescription('Manage weekly raffle')
+      .addStringOption(o => o.setName('action').setDescription('start / stop').setRequired(true)
+        .addChoices({name:'start',value:'start'},{name:'stop',value:'stop'}))
+      .addStringOption(o => o.setName('time').setDescription('Draw time HH:MM (default 10:00)'))
+      .addStringOption(o => o.setName('prize').setDescription('Prize (custom emojis supported)'))
+      .addIntegerOption(o => o.setName('winners').setDescription('1-10 winners').setMinValue(1).setMaxValue(10))
+      .addChannelOption(o => o.setName('channel').setDescription('Channel for raffle').addChannelTypes(ChannelType.GuildText)),
+
+    new SlashCommandBuilder()
+      .setName('dailyraffle')
+      .setDescription('Manage daily raffle')
+      .addStringOption(o => o.setName('action').setDescription('start / stop').setRequired(true)
+        .addChoices({name:'start',value:'start'},{name:'stop',value:'stop'}))
+      .addStringOption(o => o.setName('time').setDescription('Draw time HH:MM (default 10:00)'))
+      .addStringOption(o => o.setName('prize').setDescription('Prize (custom emojis supported)'))
+      .addIntegerOption(o => o.setName('winners').setDescription('1-10 winners').setMinValue(1).setMaxValue(10))
+      .addChannelOption(o => o.setName('channel').setDescription('Channel for raffle').addChannelTypes(ChannelType.GuildText)),
+
+    new SlashCommandBuilder()
+      .setName('checkprizes')
+      .setDescription('View your prizes')
+      .addUserOption(o => o.setName('user').setDescription('User (Bot Managers only)')),
+
+    new SlashCommandBuilder()
+      .setName('prizesclaimed')
+      .setDescription('Mark prize claimed')
+      .addUserOption(o => o.setName('user').setDescription('User').setRequired(true))
+      .addStringOption(o => o.setName('id').setDescription('Prize ID or "all"').setRequired(true)),
+  ].map(c => c.toJSON());
+
+  const rest = new REST({ version: '10' }).setToken(process.env.TOKEN);
+  try {
+    await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+    console.log('Commands registered');
+  } catch (err) {
+    console.error('Command registration failed:', err);
+  }
+});
+
+client.on('interactionCreate', async interaction => {
+  if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isRoleSelectMenu()) return;
+
+  const { commandName, member, options } = interaction;
+
+  // SETUP - added Channel select
+  if (commandName === 'setup') {
+    if (!isBotManager(member)) return interaction.reply({ content: 'No permission.', flags: 64 });
+
+    const setupV2 = {
+      flags: 32768,
+      components: [{
+        type: 17,
+        accent_color: 15073283,
+        components: [
+          { type: 10, content: "## Bot Configuration Panel" },
+          { type: 14 },
+          {
+            type: 9,
+            components: [{ type: 10, content: "### Bot Manager" }],
+            accessory: {
+              type: 2,
+              style: 1,
+              label: "Select",
+              custom_id: "btn_bot_manager"
+            }
+          },
+          { type: 14 },
+          {
+            type: 9,
+            components: [{ type: 10, content: "### Raffle Manager" }],
+            accessory: {
+              type: 2,
+              style: 1,
+              label: "Select",
+              custom_id: "btn_raffle_manager"
+            }
+          },
+          { type: 14 },
+          {
+            type: 9,
+            components: [{ type: 10, content: "### Channel (for message logging)" }],
+            accessory: {
+              type: 8, // Channel Select Menu
+              custom_id: "select_chat_log_channel",
+              placeholder: "Select channel to log messages from",
+              min_values: 0,
+              max_values: 1,
+              channel_types: [ChannelType.GuildText]
+            }
+          },
+          { type: 14 },
+          { type: 12, items: [{ media: { url: "https://i.postimg.cc/Y28hX9Wb/Untitled-design-(4).gif" } }] }
+        ]
+      }]
+    };
+
+    await interaction.reply(setupV2);
+    return;
+  }
+
+  // ROLE / CHANNEL SELECT HANDLING
+  if (interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu()) {
+    if (!isBotManager(interaction.member)) return interaction.reply({ content: 'No permission.', flags: 64 });
+
+    let key;
+    if (interaction.customId === 'select_bot_manager') key = 'botManagerRole';
+    else if (interaction.customId === 'select_raffle_manager') key = 'raffleManagerRole';
+    else if (interaction.customId === 'select_chat_log_channel') key = 'chatLogChannelId';
+
+    const value = interaction.values.length ? interaction.values[0] : null;
+
+    config[key] = value;
+    await saveConfig();
+
+    let msg = value ? `${key.replace(/([A-Z])/g, ' $1').trim()} set to <@${value}>` : `${key.replace(/([A-Z])/g, ' $1').trim()} cleared.`;
+    if (key === 'chatLogChannelId') msg = value ? `Message logging channel set to <#${value}>` : 'Message logging channel cleared.';
+
+    await interaction.update({ content: msg, components: [] });
+    return;
+  }
+
+  // BUTTON → ROLE SELECT (fallback if needed)
+  if (interaction.isButton() && ['btn_bot_manager', 'btn_raffle_manager'].includes(interaction.customId)) {
+    if (!isBotManager(interaction.member)) return interaction.reply({ content: 'No permission.', flags: 64 });
+
+    const isBot = interaction.customId === 'btn_bot_manager';
+    const menu = new RoleSelectMenuBuilder()
+      .setCustomId(isBot ? 'select_bot_manager' : 'select_raffle_manager')
+      .setPlaceholder('Select or clear role...')
+      .setMinValues(0)
+      .setMaxValues(1);
+
+    await interaction.reply({
+      content: `Select the **${isBot ? 'Bot Manager' : 'Raffle Manager'}** role:`,
+      components: [new ActionRowBuilder().addComponents(menu)],
+      flags: 64
+    });
+    return;
+  }
+
+  // RAFFLE COMMANDS
+  if (['weeklyraffle', 'dailyraffle'].includes(commandName)) {
+    if (!isBotManager(member) && !isRaffleManager(member)) return interaction.reply({ content: 'No permission.', flags: 64 });
+
+    const type = commandName.replace('raffle', '');
+    const action = options.getString('action');
+
+    if (action === 'stop') {
+      config[type].active = false;
+      config[type].nextDraw = null;
+      await saveConfig();
+      return interaction.reply({ content: `${type} raffle stopped.` });
+    }
+
+    await interaction.deferReply({ flags: 64 });
+
+    const time = options.getString('time') || '10:00';
+    const prize = options.getString('prize');
+    const winners = options.getInteger('winners');
+    const channel = options.getChannel('channel');
+
+    if (!prize || !winners || !channel) {
+      return interaction.editReply({ content: 'Missing fields.' });
+    }
+
+    // Auto-check entries in the selected raffle channel
+    const days = type === 'weekly' ? 7 : 1;
+    const since = new Date(Date.now() - days * 86400000);
+    const msgs = await fetchAllMessagesAfter(channel, since);
+    const activeUsers = new Set(msgs.map(m => m.author.id));
+    const entryCount = activeUsers.size;
+
+    const nextDraw = getNextDrawTime(time, days);
+
+    config[type] = {
+      active: true,
+      channelId: channel.id,
+      drawTime: time,
+      prize,
+      winners,
+      nextDraw: nextDraw.toISOString()
+    };
+    await saveConfig();
+
+    const raffleV2 = {
+      flags: 32768,
+      components: [{
+        type: 17,
+        accent_color: 12500670,
+        components: [
+          {
+            type: 10,
+            content: `## <a:emoji:1468753405316169967> ${type === 'weekly' ? 'Weekly' : 'Daily'} Chat Raffle\n**Prize**: ${prize}\n\n<:star:1468752797569908992> **${winners} ${winners === 1 ? 'WINNER' : 'WINNERS'} ${type.toUpperCase()}** <:star:1468752797569908992>`
+          },
+          { type: 14, spacing: 2 },
+          {
+            type: 10,
+            content: "Every message sent is automatically included in each draw. If you win, please open a https://discord.com/channels/1178164148643823666/1183283096972427305 to claim your payment."
+          },
+          { type: 14, spacing: 2 },
+          {
+            type: 10,
+            content: `Drawing: <t:${Math.floor(nextDraw.getTime() / 1000)}:R> <a:emoji:1468753405316169967>`
+          },
+          { type: 14, spacing: 2 },
+          {
+            type: 12,
+            items: [{ media: { url: "https://infinityforlife.github.io/payouts/images/raffle.png" } }]
+          }
+        ]
+      }]
+    };
+
+    await channel.send(raffleV2);
+
+    await interaction.editReply({
+      content: `Started! Next draw: <t:${Math.floor(nextDraw.getTime() / 1000)}:R>\n\n**Entry check**: ${entryCount} active users in the last ${days} day(s) → ${entryCount} total entries.`
+    });
+    return;
+  }
+
+  // CHECKPRIZES
+  if (commandName === 'checkprizes') {
+    const target = options.getUser('user') || interaction.user;
+    if (target.id !== interaction.user.id && !isBotManager(member)) {
+      return interaction.reply({ content: 'You can only check your own prizes.', flags: 64 });
+    }
+
+    const list = (prizes[target.id] || []).map(p => `${p.prize} [${p.date}] \`${p.id}\``).join('\n') || 'No prizes yet.';
+
+    const prizesV2 = {
+      flags: 32768,
+      components: [{
+        type: 17,
+        accent_color: 5763719,
+        components: [
+          { type: 10, content: `## 💸 - ${target}` },
+          { type: 14 },
+          { type: 10, content: list },
+          { type: 14 },
+          { type: 12, items: [{ media: { url: "https://i.postimg.cc/gkwyj4vd/green.png" } }] }
+        ]
+      }]
+    };
+
+    await interaction.reply(prizesV2);
+    return;
+  }
+
+  // PRIZESCLAIMED
+  if (commandName === 'prizesclaimed') {
+    if (!isBotManager(member)) return interaction.reply({ content: 'No permission.', flags: 64 });
+
+    const user = options.getUser('user');
+    const idOrAll = options.getString('id').trim().toLowerCase();
+
+    if (!prizes[user.id]) return interaction.reply({ content: 'No prizes found.' });
+
+    if (idOrAll === 'all') {
+      delete prizes[user.id];
+      await savePrizes();
+      return interaction.reply({ content: `Cleared **all** prizes for ${user}.` });
+    }
+
+    const lenBefore = prizes[user.id].length;
+    prizes[user.id] = prizes[user.id].filter(p => p.id !== idOrAll);
+    if (prizes[user.id].length === lenBefore) return interaction.reply({ content: 'Prize ID not found.' });
+    if (prizes[user.id].length === 0) delete prizes[user.id];
+    await savePrizes();
+
+    await interaction.reply({ content: `Removed prize \`${idOrAll}\` for ${user}.` });
+  }
+});
+
+client.login(process.env.TOKEN).catch(console.error);
+
+ const IMMUNITY_ROLE_ID = "1468751367500861552";
+  const LOG_CHANNEL_ID = "1469560318341550194";
